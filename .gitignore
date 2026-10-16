@@ -1,0 +1,85 @@
+# Dependencies
+node_modules/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+.venv*/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.license
+*.p12
+*.pfx
+.pytest_cache/
+.ruff_cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ML/DL
+*.pth
+*.pt
+*.onnx
+*.engine
+*.h5
+*.pb
+models/
+runs/
+
+# MLflow
+mlruns/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Generated preprocessing logs
+outputs/
+
+# Generated datasets, serving bundles and local experiment state
+artifacts/
+lenta-artifact-store/
+*.json
+*.jsonl
+*.csv
+*.sqlite
+*.db
+*.tar
+*.tar.gz
+*.zip
+*.mp4
+*.safetensors
