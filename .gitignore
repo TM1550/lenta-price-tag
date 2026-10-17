@@ -37,6 +37,7 @@ env/
 *.license
 *.p12
 *.pfx
+.pre-commit-cache/
 .pytest_cache/
 .ruff_cache/
 
