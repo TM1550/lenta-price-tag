@@ -1,3 +1,7 @@
+# Require a child name so DVC can traverse data/ when using Dulwich.
+/data/?*
+!/data/*.dvc
+
 # Dependencies
 node_modules/
 
@@ -57,6 +61,11 @@ env/
 models/
 runs/
 
+# DVC
+.dvc/cache/
+.dvc/tmp/
+.dvc/state*
+
 # MLflow
 mlruns/
 
@@ -84,3 +93,4 @@ lenta-artifact-store/
 *.zip
 *.mp4
 *.safetensors
+.dvc/config.local
