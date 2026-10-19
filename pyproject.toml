@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Price tag detection using YOLOv8"
 authors = ["Мэргэн Цыренов"]
 readme = "README.md"
-packages = [{include = "lenta_price_tag_scanner"}]
+packages = [{include = "lenta_price_tag_scanner"}, {include = "configs"}]
+include = [{path = "configs/**/*.yaml", format = ["sdist", "wheel"]}]
 
 [tool.poetry.dependencies]
 python = ">=3.12,<3.13"
