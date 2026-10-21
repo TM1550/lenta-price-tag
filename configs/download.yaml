@@ -1,0 +1,14 @@
+source: dvc
+targets:
+  - data/efficient_user_20261102.dvc
+  - data/inference_assets.dvc
+  - data/runtime_assets.dvc
+  - data/yolo_roboflow_5fold_v1.dvc
+  - data/video_oof_20261104.dvc
+  - data/yolo_deployment_v1.dvc
+url: https://drive.google.com/drive/folders/1_UbQ7x4MK9fZjA-9DqJY_A8nedsg9KMy
+output: data/raw_public
+folder: true
+hydra:
+  job:
+    chdir: false
