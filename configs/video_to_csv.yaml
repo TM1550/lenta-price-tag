@@ -7,6 +7,7 @@ output: data/video_csv
 stride: 3
 tracker: botsort.yaml
 max_frames: 0
+top_k: 3
 track_max_gap_ms: 1000
 track_max_span_ms: 10000
 track_min_iou: 0.15
@@ -14,6 +15,14 @@ imgsz: 1280
 detector_conf: 0.25
 detector_iou: 0.5
 detector_device: cpu
+quality:
+  short_side: 160
+  white_threshold: 250
+  black_threshold: 5
+  min_side: 40
+  min_sharpness: 15.0
+  min_contrast: 12.0
+  max_flat_fraction: 0.98
 hydra:
   job:
     chdir: false
