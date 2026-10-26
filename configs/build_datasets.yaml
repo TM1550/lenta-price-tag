@@ -1,3 +1,4 @@
+candidates: ../outputs/crops_full
 videos: ../data
 weights: ../models/price_tag.pt
 output: data/video_oof

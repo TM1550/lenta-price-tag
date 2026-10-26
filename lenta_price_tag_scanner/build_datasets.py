@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import hydra
@@ -33,6 +34,7 @@ def main(cfg):
     output = resolve(cfg.output)
     if output.exists():
         raise FileExistsError(output)
+    candidates = resolve(cfg.candidates)
     videos = sorted(resolve(cfg.videos).glob("*.mp4"))
     if len(videos) != 5:
         raise ValueError("Expected exactly five source videos")
@@ -41,7 +43,28 @@ def main(cfg):
     output.mkdir(parents=True)
     OmegaConf.save(cfg, output / "build_config.yaml")
     groups = {video.name: index for index, video in enumerate(videos)}
-    detector_rows = []
+    classifier_rows, detector_rows = [], []
+    for line in (candidates / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        if row["suggestion"] == "review":
+            continue
+        video_name = Path(row["video"]).name
+        label = int(row["suggestion"] == "positive")
+        relative = Path("efficient/images") / str(label) / video_name / Path(row["crop"]).name
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidates / row["crop"], target)
+        classifier_rows.append(
+            dict(
+                image=relative.as_posix(),
+                label=label,
+                video=video_name,
+                fold=groups[video_name],
+                source="teacher_pseudo",
+                reviewed=False,
+                teacher_score=row["teacher_score"],
+            )
+        )
     detector = YOLO(str(resolve(cfg.weights)))
     skipped = 0
     for video in videos:
@@ -95,7 +118,7 @@ def main(cfg):
         finally:
             capture.release()
         print(f"Prepared {video.name}: {len(detector_rows)} frames total", flush=True)
-    for name, rows in [("yolo", detector_rows)]:
+    for name, rows in [("efficient", classifier_rows), ("yolo", detector_rows)]:
         write_json(output / name / "manifest.json", rows)
         folds = []
         for fold in range(5):
@@ -110,12 +133,13 @@ def main(cfg):
         dict(
             videos={video.name: checksum(video) for video in videos},
             detector_sha256=checksum(resolve(cfg.weights)),
+            candidates_manifest_sha256=checksum(candidates / "manifest.jsonl"),
             groups=groups,
             skipped_yolo_frames=skipped,
             caveat="Teacher agreement only, not independent ground-truth evaluation",
         ),
     )
-    print(f"Completed: {len(detector_rows)} YOLO frames")
+    print(f"Completed: {len(classifier_rows)} crops, {len(detector_rows)} YOLO frames")
 
 
 if __name__ == "__main__":
