@@ -15,6 +15,10 @@ imgsz: 1280
 detector_conf: 0.25
 detector_iou: 0.5
 detector_device: cpu
+efficient_weights: data/inference_assets/efficient.pt
+efficient_mode: rank
+efficient_threshold: 0.5
+efficient_rank_weight: 0.5
 quality:
   short_side: 160
   white_threshold: 250

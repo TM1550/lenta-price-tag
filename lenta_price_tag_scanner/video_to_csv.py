@@ -10,7 +10,7 @@ from PIL import Image
 
 from .build_datasets import checksum, resolve, write_json
 from .crop_quality import quality, rejection_reasons
-from .detector_assets import detector_for_video
+from .detector_assets import classifier_selection, detector_for_video
 
 
 def bbox_iou(left, right):
@@ -27,6 +27,12 @@ def select_crops(cfg, output):
     import torch
     from ultralytics import YOLO
 
+    classifier, transform = None, None
+    efficient_mode = cfg.get("efficient_mode", "filter" if cfg.efficient_weights else "off")
+    if cfg.efficient_weights and efficient_mode != "off":
+        from .classifier import load_classifier
+
+        classifier, transform, _ = load_classifier(resolve(cfg.efficient_weights))
     videos = sorted(resolve(cfg.videos).glob(cfg.pattern))
     if not videos:
         raise ValueError("Local videos not found")
@@ -104,7 +110,22 @@ def select_crops(cfg, output):
                         crop = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
                         values = quality(crop, cfg.quality)
                         reasons = rejection_reasons(values, cfg.quality)
-                        rank = math.log1p(values["sharpness"]) * math.sqrt(values["min_side"])
+                        classifier_score = None
+                        if classifier is not None and not reasons:
+                            with torch.inference_mode():
+                                classifier_score = float(
+                                    torch.sigmoid(classifier(transform(crop).unsqueeze(0))).item()
+                                )
+                        base_rank = math.log1p(values["sharpness"]) * math.sqrt(values["min_side"])
+                        rank, classifier_rejected = classifier_selection(
+                            base_rank,
+                            classifier_score,
+                            efficient_mode,
+                            cfg.efficient_threshold,
+                            cfg.get("efficient_rank_weight", 0.5),
+                        )
+                        if classifier_rejected:
+                            reasons.append("efficientnet")
                         record = dict(
                             filename=video.name,
                             track_id=track,
@@ -116,6 +137,8 @@ def select_crops(cfg, output):
                             quality=values,
                             detector_score=float(box.conf.item()),
                             rejected=reasons,
+                            classifier_score=classifier_score,
+                            efficient_mode=efficient_mode,
                         )
                         audit.write(json.dumps(record) + "\n")
                         if reasons:

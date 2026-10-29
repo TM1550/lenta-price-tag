@@ -6,6 +6,7 @@ import hydra
 from omegaconf import OmegaConf
 
 from .build_datasets import resolve, write_json
+from .constants import IMAGENET_MEAN, IMAGENET_STD, METRIC_EPSILON
 from .data_loader import download_data_with_dvc
 
 
@@ -20,6 +21,112 @@ def prepare(cfg, kind, fold):
     if not train or not valid:
         raise ValueError("Empty fold")
     return root, train, valid
+
+
+def efficient(cfg, fold, output):
+    import lightning as lightning
+    import timm
+    import torch
+    from PIL import Image
+    from torch.utils.data import DataLoader, Dataset
+    from torchvision import transforms
+
+    root, training, validation = prepare(cfg, "efficient", fold)
+    transform = transforms.Compose(
+        [
+            transforms.Resize((cfg.oof.size, cfg.oof.size)),
+            transforms.ToTensor(),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        ]
+    )
+
+    class Crops(Dataset):
+        def __init__(self, rows):
+            self.rows = rows
+
+        def __len__(self):
+            return len(self.rows)
+
+        def __getitem__(self, index):
+            row = self.rows[index]
+            with Image.open(root / row["image"]) as image:
+                pixels = transform(image.convert("RGB"))
+            return pixels, torch.tensor(float(row["label"]))
+
+    class Classifier(lightning.LightningModule):
+        def __init__(self):
+            super().__init__()
+            self.model = timm.create_model(
+                cfg.oof.architecture, pretrained=cfg.oof.pretrained, num_classes=1
+            )
+
+        def forward(self, pixels):
+            return self.model(pixels).flatten()
+
+        def training_step(self, batch, batch_index):
+            pixels, labels = batch
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(self(pixels), labels)
+            self.log("train_loss", loss, on_step=False, on_epoch=True, batch_size=len(labels))
+            return loss
+
+        def configure_optimizers(self):
+            return torch.optim.AdamW(
+                self.parameters(), lr=cfg.oof.lr, weight_decay=cfg.oof.weight_decay
+            )
+
+    lightning.seed_everything(cfg.seed + fold, workers=True)
+    model = Classifier()
+    loader = DataLoader(
+        Crops(training), batch_size=cfg.oof.batch, shuffle=True, num_workers=cfg.oof.workers
+    )
+    trainer = lightning.Trainer(
+        max_epochs=cfg.smoke_epochs if cfg.smoke else cfg.oof.epochs,
+        accelerator=cfg.oof.accelerator,
+        devices=1,
+        logger=lightning.pytorch.loggers.CSVLogger(str(output), name="history"),
+        enable_checkpointing=False,
+        deterministic=True,
+        default_root_dir=str(output),
+        enable_progress_bar=False,
+    )
+    # Held-out video is evaluated only after fixed-epoch training: no checkpoint selection.
+    trainer.fit(model, loader)
+    model.cpu().eval()
+    torch.save(
+        dict(
+            state_dict=model.model.state_dict(),
+            architecture=cfg.oof.architecture,
+            size=cfg.oof.size,
+            color="RGB",
+            positive_class=1,
+        ),
+        output / "model.pt",
+    )
+    probabilities, targets = [], []
+    with torch.inference_mode():
+        for pixels, labels in DataLoader(Crops(validation), batch_size=cfg.oof.batch):
+            probabilities.extend(torch.sigmoid(model(pixels)).tolist())
+            targets.extend(labels.tolist())
+    scores = torch.tensor(probabilities)
+    truth = torch.tensor(targets).bool()
+    predicted = scores >= cfg.oof.threshold
+    true_positive = int((predicted & truth).sum())
+    false_positive = int((predicted & ~truth).sum())
+    false_negative = int((~predicted & truth).sum())
+    precision = true_positive / max(1, true_positive + false_positive)
+    recall = true_positive / max(1, true_positive + false_negative)
+    metrics = dict(
+        precision=precision,
+        recall=recall,
+        f1=2 * precision * recall / max(METRIC_EPSILON, precision + recall),
+        accuracy=float((predicted == truth).float().mean()),
+        val_loss=float(torch.nn.functional.binary_cross_entropy(scores, torch.tensor(targets))),
+    )
+    predictions = [
+        dict(**row, probability=probability) for row, probability in zip(validation, probabilities)
+    ]
+    write_json(output / "oof_predictions.json", predictions)
+    return metrics
 
 
 def yolo(cfg, fold, output):
@@ -113,7 +220,7 @@ def main(cfg):
     for fold in selected:
         fold_output = output / f"fold_{fold}"
         fold_output.mkdir()
-        metrics = yolo(cfg, fold, fold_output)
+        metrics = (efficient if cfg.oof.kind == "efficient" else yolo)(cfg, fold, fold_output)
         history.append(dict(fold=fold, metrics=metrics))
         write_json(output / "metrics.json", history)
 

@@ -35,3 +35,18 @@ def detector_for_video(cfg, video):
     if entry and sha256 != entry["sha256"]:
         raise ValueError(f"Detector checkpoint checksum mismatch: {name}")
     return dict(checkpoint=str(path), sha256=sha256, source=source, fold=entry.get("fold"))
+
+
+def classifier_selection(rank, probability, mode, threshold, weight):
+    """Rank mode retains low-scoring crops; only explicit filter mode rejects them."""
+    if mode not in {"off", "rank", "filter"}:
+        raise ValueError("efficient_mode must be off, rank or filter")
+    if not 0 <= weight <= 1 or not 0 <= threshold <= 1:
+        raise ValueError("Classifier thresholds/weights must be within [0, 1]")
+    if probability is None or mode == "off":
+        return rank, False
+    if not 0 <= probability <= 1:
+        raise ValueError("Invalid classifier probability")
+    if mode == "filter":
+        return rank, probability < threshold
+    return rank * (1 - weight + weight * probability), False

@@ -1,12 +1,12 @@
 defaults:
-  - oof: yolo_roboflow
+  - oof: efficient
   - _self_
-dataset: data/yolo_roboflow_5fold_v1
-output: runs/yolo_roboflow_5fold_v1
+dataset: data/efficient_user_20261102
+output: runs/oof_efficient
 folds: null
 seed: 42
 pull_dvc: true
-dvc_targets: [data/yolo_roboflow_5fold_v1.dvc]
+dvc_targets: [data/efficient_user_20261102.dvc]
 smoke: false
 smoke_samples: 8
 smoke_epochs: 2
