@@ -1,13 +1,15 @@
 """Train independent video folds; preserve each dataset's annotation provenance."""
 
+import csv
 import json
+import re
 
 import hydra
 from omegaconf import OmegaConf
 
-from .build_datasets import resolve, write_json
+from .build_datasets import checksum, resolve, write_json
 from .constants import IMAGENET_MEAN, IMAGENET_STD, METRIC_EPSILON
-from .data_loader import download_data_with_dvc
+from .data_loader import code_version, download_data_with_dvc
 
 
 def prepare(cfg, kind, fold):
@@ -25,6 +27,7 @@ def prepare(cfg, kind, fold):
 
 def efficient(cfg, fold, output):
     import lightning as lightning
+    import mlflow
     import timm
     import torch
     from PIL import Image
@@ -74,6 +77,14 @@ def efficient(cfg, fold, output):
                 self.parameters(), lr=cfg.oof.lr, weight_decay=cfg.oof.weight_decay
             )
 
+    class Metrics(lightning.Callback):
+        def on_train_epoch_end(self, trainer, module):
+            mlflow.log_metric(
+                "train_loss",
+                float(trainer.callback_metrics["train_loss"]),
+                step=trainer.current_epoch,
+            )
+
     lightning.seed_everything(cfg.seed + fold, workers=True)
     model = Classifier()
     loader = DataLoader(
@@ -84,6 +95,7 @@ def efficient(cfg, fold, output):
         accelerator=cfg.oof.accelerator,
         devices=1,
         logger=lightning.pytorch.loggers.CSVLogger(str(output), name="history"),
+        callbacks=[Metrics()],
         enable_checkpointing=False,
         deterministic=True,
         default_root_dir=str(output),
@@ -130,6 +142,7 @@ def efficient(cfg, fold, output):
 
 
 def yolo(cfg, fold, output):
+    import mlflow
     from ultralytics import YOLO
 
     if not str(cfg.oof.architecture).endswith((".yaml", ".yml")):
@@ -148,6 +161,22 @@ def yolo(cfg, fold, output):
     OmegaConf.save(OmegaConf.create(data), output / "data.yaml")
     model = YOLO(cfg.oof.architecture)
 
+    def log_epoch(trainer):
+        values = trainer.label_loss_items(trainer.tloss, prefix="train")
+        mlflow.log_metrics({key: float(value) for key, value in values.items()}, step=trainer.epoch)
+
+    def use_project_tracking(trainer):
+        # This project owns the active run; prevent a second MLflow integration from
+        # replacing its experiment, conflicting with params or enabling global autolog.
+        for event, handlers in trainer.callbacks.items():
+            trainer.callbacks[event] = [
+                handler
+                for handler in handlers
+                if handler.__module__ != "ultralytics.utils.callbacks.mlflow"
+            ]
+
+    model.add_callback("on_pretrain_routine_start", use_project_tracking)
+    model.add_callback("on_train_epoch_end", log_epoch)
     model.train(
         data=str(output / "data.yaml"),
         epochs=cfg.smoke_epochs if cfg.smoke else cfg.oof.epochs,
@@ -194,8 +223,67 @@ def yolo(cfg, fold, output):
     return {key: float(value) for key, value in result.results_dict.items()}
 
 
+def training_plots(output, smoke):
+    """Preserve actual per-epoch losses, alongside fold-level evaluation plots."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    destination = output / "plots"
+    destination.mkdir(exist_ok=True)
+    paths = [output / "training/results.csv", *sorted(output.glob("history/*/metrics.csv"))]
+    for path in paths:
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8", newline="") as stream:
+            rows = [
+                {key.strip(): value for key, value in row.items()} for row in csv.DictReader(stream)
+            ]
+        if not rows:
+            continue
+        for metric in [key for key in rows[0] if "loss" in key]:
+            values = [(float(row["epoch"]), float(row[metric])) for row in rows if row.get(metric)]
+            if not values:
+                continue
+            figure, axes = plt.subplots()
+            axes.plot([value[0] for value in values], [value[1] for value in values], marker="o")
+            axes.set(
+                xlabel="Epoch", ylabel=metric, title="CPU control run" if smoke else "Training loss"
+            )
+            figure.tight_layout()
+            figure.savefig(destination / (metric.replace("/", "_") + ".png"))
+            plt.close(figure)
+
+
+def plots(history, output, smoke=False):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    destination = output / "plots"
+    destination.mkdir()
+    for metric in history[0]["metrics"]:
+        figure, axes = plt.subplots()
+        axes.plot(
+            [row["fold"] for row in history],
+            [row["metrics"][metric] for row in history],
+            marker="o",
+        )
+        axes.set(
+            xlabel="Held-out video fold",
+            ylabel=metric,
+            title="Control run: not a quality estimate" if smoke else "Held-out video metrics",
+        )
+        figure.tight_layout()
+        figure.savefig(destination / (metric.replace("/", "_") + ".png"))
+        plt.close(figure)
+
+
 @hydra.main(version_base=None, config_path="../configs", config_name="train_oof")
 def main(cfg):
+    import mlflow
     import torch
 
     if cfg.cpu_threads < 1 or cfg.smoke_samples < 2 or cfg.smoke_epochs < 1:
@@ -216,13 +304,51 @@ def main(cfg):
     output = resolve(cfg.output)
     output.mkdir(parents=True, exist_ok=False)
     OmegaConf.save(cfg, output / "config.yaml")
+    mlflow.set_tracking_uri(cfg.mlflow_uri)
+    mlflow.set_experiment(cfg.experiment)
     history = []
     for fold in selected:
         fold_output = output / f"fold_{fold}"
         fold_output.mkdir()
-        metrics = (efficient if cfg.oof.kind == "efficient" else yolo)(cfg, fold, fold_output)
-        history.append(dict(fold=fold, metrics=metrics))
-        write_json(output / "metrics.json", history)
+        with mlflow.start_run(run_name=f"{cfg.oof.kind}_fold_{fold}"):
+            mlflow.log_params(
+                dict(
+                    fold=fold,
+                    seed=cfg.seed + fold,
+                    **code_version(),
+                    pseudo_labels=any(row.get("source") == "teacher_pseudo" for row in rows),
+                    smoke=cfg.smoke,
+                    effective_epochs=cfg.smoke_epochs if cfg.smoke else cfg.oof.epochs,
+                    smoke_samples=cfg.smoke_samples,
+                    cpu_threads=cfg.cpu_threads,
+                    manifest_sha256=checksum(resolve(cfg.dataset) / cfg.oof.kind / "manifest.json"),
+                    **OmegaConf.to_container(cfg.oof),
+                )
+            )
+            mlflow.log_artifact(str(output / "config.yaml"))
+            metrics = (efficient if cfg.oof.kind == "efficient" else yolo)(cfg, fold, fold_output)
+            mlflow.log_metrics(
+                {re.sub(r"[^a-zA-Z0-9_./ -]", "_", key): value for key, value in metrics.items()}
+            )
+            mlflow.log_artifact(str(fold_output / "oof_predictions.json"))
+            training_plots(fold_output, cfg.smoke)
+            mlflow.log_artifacts(str(fold_output / "plots"), artifact_path="training_plots")
+            history.append(dict(fold=fold, metrics=metrics))
+            write_json(output / "metrics.json", history)
+    plots(history, output, cfg.smoke)
+    with mlflow.start_run(run_name=f"{cfg.oof.kind}_oof_summary"):
+        mlflow.log_params(code_version())
+        mlflow.log_param("smoke", cfg.smoke)
+        for row in history:
+            mlflow.log_metrics(
+                {
+                    re.sub(r"[^a-zA-Z0-9_./ -]", "_", key): value
+                    for key, value in row["metrics"].items()
+                },
+                step=row["fold"],
+            )
+        mlflow.log_artifacts(str(output / "plots"), artifact_path="plots")
+        mlflow.log_artifact(str(output / "config.yaml"))
 
 
 if __name__ == "__main__":

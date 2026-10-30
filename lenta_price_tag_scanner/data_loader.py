@@ -1,5 +1,6 @@
 """Explicit, fail-fast DVC materialization and public-source bootstrap."""
 
+import subprocess
 from pathlib import Path
 
 
@@ -36,3 +37,11 @@ def download_data(url, output, folder=False):
     if not result:
         raise RuntimeError("Public download failed; check URL and access")
     return result
+
+
+def code_version():
+    result = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    if result.returncode:
+        return {"git_commit": "uncommitted", "git_dirty": True}
+    status = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True)
+    return {"git_commit": result.stdout.strip(), "git_dirty": bool(status.stdout.strip())}
