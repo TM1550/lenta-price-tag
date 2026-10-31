@@ -1,3 +1,6 @@
+defaults:
+  - text_prototype@ocr
+  - _self_
 videos: data/inference_assets/videos
 pattern: "*.mp4"
 yolo_weights: null
@@ -19,6 +22,7 @@ efficient_weights: data/inference_assets/efficient.pt
 efficient_mode: rank
 efficient_threshold: 0.5
 efficient_rank_weight: 0.5
+rotation_ccw: 90
 quality:
   short_side: 160
   white_threshold: 250
@@ -27,6 +31,13 @@ quality:
   min_sharpness: 15.0
   min_contrast: 12.0
   max_flat_fraction: 0.98
+ocr:
+  backend: paddle
+  device: cpu
+  preprocess: none
+  paddle_cache: data/runtime_assets/paddle
+  text_detection_model_dir: data/runtime_assets/paddle/official_models/PP-OCRv5_mobile_det
+  text_recognition_model_dir: data/runtime_assets/paddle/official_models/eslav_PP-OCRv5_mobile_rec
 hydra:
   job:
     chdir: false
