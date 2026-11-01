@@ -6,11 +6,15 @@ import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from omegaconf import OmegaConf
 from PIL import Image
 
 from .build_datasets import checksum, resolve, write_json
+from .cpu_ocr import FIELDS, catalogue, match_catalog, valid_gtin
 from .crop_quality import quality, rejection_reasons
 from .detector_assets import classifier_selection, detector_for_video
+from .field_extraction import compatible_observations, crop_fields, fuse
+from .text_prototype import TextReader
 
 
 def bbox_iou(left, right):
@@ -184,3 +188,128 @@ def select_crops(cfg, output):
             for crop in track["crops"]:
                 stream.write(json.dumps(crop) + "\n")
     return all_tracks, counts
+
+
+def recognize(cfg, output, tracks):
+    reader = TextReader(cfg.ocr)
+    fallback = None
+    fallback_count = 0
+    connection = None
+    if cfg.catalogue_csv:
+        connection = catalogue(resolve(cfg.catalogue_csv), resolve(cfg.catalogue_db), cfg.encoding)
+    rows = []
+    with (output / "details.jsonl").open("w", encoding="utf-8") as details:
+        for track in tracks:
+            if not track["crops"]:
+                continue
+            observations = []
+            seen = set()
+            for crop in track["crops"]:
+                if crop["sha256"] in seen:
+                    continue  # Identical pixels must not supply independent votes.
+                seen.add(crop["sha256"])
+                path = (output / crop["image"]).resolve()
+                path.relative_to(output.resolve())
+                with Image.open(path) as original:
+                    image = original.convert("RGB").rotate(cfg.rotation_ccw, expand=True)
+                text, truncated = reader.read(image)
+                fields, provenance = crop_fields(
+                    image,
+                    text,
+                    reader.last_lines,
+                    reader.last_size,
+                    cfg.price_template_field,
+                    cfg.ocr_confidence,
+                    cfg.get("extraction"),
+                )
+                observations.append(
+                    dict(
+                        image=crop["image"],
+                        fields=fields,
+                        provenance=provenance,
+                        text=text,
+                        truncated=truncated,
+                    )
+                )
+            best = track["crops"][0]
+            compatible, excluded = compatible_observations(observations)
+            fields, sources, conflicts = fuse(compatible)
+            fallback_text = None
+            if (
+                cfg.vlm_fallback
+                and fallback_count < cfg.vlm_limit
+                and (
+                    cfg.vlm_name_override
+                    or not fields.get("product_name")
+                    or not fields.get("price_card")
+                )
+            ):
+                if fallback is None:
+                    fallback_cfg = OmegaConf.merge(
+                        cfg.ocr, dict(backend=cfg.vlm_backend, device="cuda")
+                    )
+                    fallback = TextReader(fallback_cfg)
+                with Image.open(output / best["image"]) as original:
+                    image = original.convert("RGB").rotate(cfg.rotation_ccw, expand=True)
+                fallback_text, truncated = fallback.read(image)
+                fallback_count += 1
+                proposed, _ = crop_fields(
+                    image,
+                    fallback_text,
+                    [],
+                    image.size,
+                    "",
+                    cfg.ocr_confidence,
+                    cfg.get("extraction"),
+                )
+                # Never overwrite decoded/consensus fields; fallback suggestions remain traceable.
+                for key, value in proposed.items():
+                    if (
+                        (not fields.get(key) or (key == "product_name" and cfg.vlm_name_override))
+                        and key not in conflicts
+                        and not truncated
+                    ):
+                        fields[key] = value
+                        sources[key] = ["vlm_fallback:" + best["image"]]
+            matched, suggestions = None, []
+            if connection:
+                codes = {
+                    fields[key]
+                    for key in ("barcode", "qr_code_barcode")
+                    if valid_gtin(fields.get(key, ""))
+                }
+                matched, suggestions = match_catalog(
+                    connection, codes, fields.get("product_name", ""), cfg.get("catalogue_top_k", 5)
+                )
+                if matched:
+                    fields["product_name"] = matched["fullname"]
+                    sources["product_name"] = ["catalogue_exact_code"]
+            row = dict.fromkeys(FIELDS, "")
+            row.update(fields)
+            row.update(filename=best["filename"], frame_timestamp=best["frame_timestamp"])
+            row.update(dict(zip(["x_min", "y_min", "x_max", "y_max"], best["bbox_xyxy"])))
+            rows.append(row)
+            details.write(
+                json.dumps(
+                    dict(
+                        track_id=track["track_id"],
+                        csv_row_index=len(rows) - 1,
+                        filename=track["filename"],
+                        fields=row,
+                        observations=observations,
+                        field_sources=sources,
+                        conflicts=conflicts,
+                        excluded_identity_crops=excluded,
+                        catalogue_exact=matched,
+                        catalogue_suggestions=suggestions,
+                        fallback_text=fallback_text,
+                    ),
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            details.flush()
+            print(f"OCR {len(rows)}/{len(tracks)}: {track['filename']}", flush=True)
+    if connection:
+        connection.close()
+    return rows

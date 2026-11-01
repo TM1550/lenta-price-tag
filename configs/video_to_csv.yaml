@@ -1,5 +1,6 @@
 defaults:
   - text_prototype@ocr
+  - extraction: default
   - _self_
 videos: data/inference_assets/videos
 pattern: "*.mp4"
@@ -38,6 +39,16 @@ ocr:
   paddle_cache: data/runtime_assets/paddle
   text_detection_model_dir: data/runtime_assets/paddle/official_models/PP-OCRv5_mobile_det
   text_recognition_model_dir: data/runtime_assets/paddle/official_models/eslav_PP-OCRv5_mobile_rec
+ocr_confidence: 0.5
+price_template_field: price_card
+vlm_fallback: false
+vlm_backend: qwen
+vlm_name_override: false
+vlm_limit: 100
+catalogue_csv: data/inference_assets/db_hack.csv
+catalogue_top_k: 5
+catalogue_db: data/catalogue.sqlite
+encoding: cp1251
 hydra:
   job:
     chdir: false
