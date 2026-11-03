@@ -7,9 +7,18 @@ pattern: "*.mp4"
 yolo_weights: null
 yolo_model_map: data/video_oof_20261104/model_by_video.json
 yolo_default_weights: data/video_oof_20261104/models/fold_0.pt
+pull_dvc: true
+dvc_targets:
+  [
+    data/inference_assets.dvc,
+    data/runtime_assets.dvc,
+    data/video_oof_20261104.dvc,
+  ]
 output: data/video_csv
+resume_tracks: null
 stride: 3
 tracker: botsort.yaml
+detection_only: false
 max_frames: 0
 top_k: 3
 track_max_gap_ms: 1000

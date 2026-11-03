@@ -1,19 +1,23 @@
-"""Detect and track price tags, then rank crops for OCR."""
+"""Video -> tracker -> quality-ranked crops -> OCR/QR -> catalogue -> CSV/coverage."""
 
+import csv
 import gc
 import json
 import math
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import hydra
 from omegaconf import OmegaConf
 from PIL import Image
 
 from .build_datasets import checksum, resolve, write_json
 from .cpu_ocr import FIELDS, catalogue, match_catalog, valid_gtin
 from .crop_quality import quality, rejection_reasons
+from .data_loader import code_version, download_data_with_dvc
 from .detector_assets import classifier_selection, detector_for_video
-from .field_extraction import compatible_observations, crop_fields, fuse
+from .field_extraction import CONTENT_FIELDS, compatible_observations, coverage, crop_fields, fuse
 from .text_prototype import TextReader
 
 
@@ -31,6 +35,8 @@ def select_crops(cfg, output):
     import torch
     from ultralytics import YOLO
 
+    torch.set_num_threads(cfg.ocr.cpu_threads)
+    cv2.setNumThreads(cfg.ocr.cpu_threads)
     classifier, transform = None, None
     efficient_mode = cfg.get("efficient_mode", "filter" if cfg.efficient_weights else "off")
     if cfg.efficient_weights and efficient_mode != "off":
@@ -197,7 +203,7 @@ def recognize(cfg, output, tracks):
     connection = None
     if cfg.catalogue_csv:
         connection = catalogue(resolve(cfg.catalogue_csv), resolve(cfg.catalogue_db), cfg.encoding)
-    rows = []
+    rows, per_video = [], defaultdict(list)
     with (output / "details.jsonl").open("w", encoding="utf-8") as details:
         for track in tracks:
             if not track["crops"]:
@@ -289,6 +295,7 @@ def recognize(cfg, output, tracks):
             row.update(filename=best["filename"], frame_timestamp=best["frame_timestamp"])
             row.update(dict(zip(["x_min", "y_min", "x_max", "y_max"], best["bbox_xyxy"])))
             rows.append(row)
+            per_video[row["filename"]].append(row)
             details.write(
                 json.dumps(
                     dict(
@@ -312,4 +319,134 @@ def recognize(cfg, output, tracks):
             print(f"OCR {len(rows)}/{len(tracks)}: {track['filename']}", flush=True)
     if connection:
         connection.close()
-    return rows
+    with (output / "submission.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    metrics = coverage(rows)
+    metrics["core_fields"] = coverage(rows, CONTENT_FIELDS[:12])
+    metrics["qr_fields"] = coverage(rows, CONTENT_FIELDS[12:])
+    metrics["per_video"] = {video: coverage(values) for video, values in per_video.items()}
+    metrics["tracks_detected"] = len(tracks)
+    metrics["tracks_with_output"] = len(rows)
+    metrics["track_retention"] = len(rows) / len(tracks) if tracks else 0
+    denominator = len(tracks) * len(metrics["fields"])
+    metrics["coverage_all_detected_tracks"] = (
+        metrics["filled_cells"] / denominator if denominator else 0
+    )
+    metrics["vlm_fallback_calls"] = fallback_count
+    metrics["identity_note"] = (
+        "One row per bounded tracker segment; fragmentation can duplicate physical tags."
+    )
+    write_json(output / "metrics.json", metrics)
+    return metrics
+
+
+@hydra.main(version_base=None, config_path="../configs", config_name="video_to_csv")
+def main(cfg):
+    download_data_with_dvc(cfg.get("dvc_targets", []), cfg.get("pull_dvc", False))
+    if cfg.stride < 1 or cfg.top_k < 1 or cfg.max_frames < 0 or cfg.vlm_limit < 0:
+        raise ValueError("Invalid frame, crop or fallback budget")
+    if cfg.rotation_ccw not in (0, 90, 180, 270):
+        raise ValueError("Invalid rotation")
+    if cfg.price_template_field not in ("", "price_card", "price_default"):
+        raise ValueError("Invalid template price assignment")
+    efficient_mode = cfg.get("efficient_mode", "filter" if cfg.efficient_weights else "off")
+    classifier_selection(
+        1, None, efficient_mode, cfg.efficient_threshold, cfg.get("efficient_rank_weight", 0.5)
+    )
+    if efficient_mode != "off" and not cfg.efficient_weights:
+        raise ValueError("Enabled EfficientNet requires efficient_weights")
+    output = resolve(cfg.output)
+    output.mkdir(parents=True, exist_ok=False)
+    OmegaConf.save(cfg, output / "config.yaml")
+    tick = time.perf_counter()
+    if cfg.resume_tracks:
+        manifest = resolve(cfg.resume_tracks)
+        original_root = manifest.parent
+        tracks = json.loads(manifest.read_text(encoding="utf-8"))
+        # Reuse bounded local crops without repeating detector execution.
+        import shutil
+
+        for name in (
+            "detection_summary.json",
+            "filter_audit.jsonl",
+            "ocr_inputs.jsonl",
+            "detectors.json",
+        ):
+            artifact = original_root / name
+            if artifact.is_file():
+                shutil.copyfile(artifact, output / name)
+        if not (output / "detectors.json").is_file():
+            source_metrics = original_root / "metrics.json"
+            previous = json.loads(source_metrics.read_text()) if source_metrics.is_file() else {}
+            write_json(
+                output / "detectors.json",
+                {
+                    track["filename"]: dict(
+                        source="reused_detections",
+                        checkpoint=None,
+                        sha256=previous.get("yolo_sha256"),
+                    )
+                    for track in tracks
+                },
+            )
+        write_json(
+            output / "detection_source.json",
+            dict(
+                tracks_sha256=checksum(manifest),
+                source_config=(
+                    OmegaConf.to_container(
+                        OmegaConf.load(original_root / "config.yaml"), resolve=True
+                    )
+                    if (original_root / "config.yaml").is_file()
+                    else None
+                ),
+            ),
+        )
+        for track in tracks:
+            for crop in track["crops"]:
+                source = (original_root / crop["image"]).resolve()
+                source.relative_to(original_root.resolve())
+                target = (output / crop["image"]).resolve()
+                target.relative_to(output.resolve())
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+        write_json(output / "tracks.json", tracks)
+    else:
+        tracks, _ = select_crops(cfg, output)
+    if cfg.detection_only:
+        print(f"Detection-only completed: {len(tracks)} track segments")
+        return
+    metrics = recognize(cfg, output, tracks)
+    metrics["total_seconds"] = time.perf_counter() - tick
+    metrics["timing_scope"] = "OCR with reused detections" if cfg.resume_tracks else "video to CSV"
+    metrics["detectors"] = json.loads((output / "detectors.json").read_text())
+    detector_hashes = {value["sha256"] for value in metrics["detectors"].values()}
+    metrics["yolo_sha256"] = next(iter(detector_hashes)) if len(detector_hashes) == 1 else None
+    metrics["efficient_mode"] = "reused_selection" if cfg.resume_tracks else efficient_mode
+    metrics["efficient_sha256"] = (
+        checksum(resolve(cfg.efficient_weights))
+        if not cfg.resume_tracks and efficient_mode != "off"
+        else None
+    )
+    metrics["code_version"] = code_version()
+    write_json(output / "metrics.json", metrics)
+    print(
+        json.dumps(
+            {
+                key: metrics[key]
+                for key in (
+                    "rows",
+                    "coverage",
+                    "mean_filled_fields",
+                    "coverage_all_detected_tracks",
+                    "total_seconds",
+                )
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
