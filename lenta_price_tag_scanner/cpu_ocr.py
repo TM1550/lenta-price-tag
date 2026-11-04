@@ -1,10 +1,17 @@
 """CPU text extraction and conservative local catalogue lookup."""
 
 import csv
+import json
 import re
 import sqlite3
+import time
+from collections import Counter
 from urllib.parse import parse_qsl, urlparse
 
+import hydra
+from omegaconf import OmegaConf
+
+from .build_datasets import checksum, resolve, write_json
 from .constants import PRICE_LAYOUT_DEFAULTS
 
 FIELDS = (
@@ -188,3 +195,147 @@ def prominent_price(lines, height, width, confidence, options=None):
         <= rubles[4] + rubles[0] * options["cents_bottom_margin_ratio"]
     ]
     return rubles[1] + "." + cents[0][1] if len(cents) == 1 else ""
+
+
+@hydra.main(version_base=None, config_path="../configs", config_name="cpu_ocr")
+def main(cfg):
+    import cv2
+    import easyocr
+    import torch
+    import zxingcpp
+
+    if cfg.cpu_threads < 1 or cfg.per_video < 0 or cfg.max_side < 1:
+        raise ValueError("Invalid resource or sampling configuration")
+    torch.set_num_threads(cfg.cpu_threads)
+    cv2.setNumThreads(cfg.cpu_threads)
+    inputs = resolve(cfg.inputs)
+    output = resolve(cfg.output)
+    if output.exists():
+        raise FileExistsError(output)
+    output.mkdir(parents=True)
+    OmegaConf.save(cfg, output / "config.yaml")
+    rows = [json.loads(line) for line in inputs.read_text(encoding="utf-8").splitlines()]
+    connection = catalogue(resolve(cfg.catalogue_csv), resolve(cfg.catalogue_db), cfg.encoding)
+    reader = easyocr.Reader(
+        ["ru", "en"],
+        gpu=False,
+        quantize=True,
+        verbose=False,
+        model_storage_directory=str(resolve(cfg.model_dir)),
+        user_network_directory=str(resolve(cfg.model_dir) / "user_network"),
+    )
+    counts = Counter()
+    start = time.perf_counter()
+    with (
+        (output / "observations.csv").open("w", encoding="utf-8-sig", newline="") as stream,
+        (output / "details.jsonl").open("w", encoding="utf-8") as details,
+    ):
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        for row in rows:
+            if cfg.per_video and counts[row["filename"]] >= cfg.per_video:
+                continue
+            tick = time.perf_counter()
+            image_path = (inputs.parent / row["image"]).resolve()
+            image_path.relative_to(inputs.parent.resolve())
+            image = cv2.imread(str(image_path))
+            if image is None:
+                raise ValueError(f"Unreadable image: {image_path}")
+            if cfg.rotation_ccw == 90:
+                image = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            elif cfg.rotation_ccw == 180:
+                image = cv2.rotate(image, cv2.ROTATE_180)
+            elif cfg.rotation_ccw == 270:
+                image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+            elif cfg.rotation_ccw != 0:
+                raise ValueError("rotation_ccw must be 0, 90, 180 or 270")
+            scale = min(cfg.scale, cfg.max_side / max(image.shape[:2]))
+            image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            decoded = zxingcpp.read_barcodes(image)
+            codes, qr_values, conflicts = set(), {}, set()
+            for code in decoded:
+                if str(code.format) in ("EAN13", "EAN8", "UPCA", "UPCE") and valid_gtin(code.text):
+                    codes.add(code.text)
+                for field, value in qr_fields(code.text).items():
+                    if field in qr_values and qr_values[field] != value:
+                        conflicts.add(field)
+                    qr_values[field] = value
+            for field in conflicts:
+                qr_values.pop(field, None)
+            if valid_gtin(qr_values.get("qr_code_barcode", "")):
+                codes.add(qr_values["qr_code_barcode"])
+            lines = reader.readtext(
+                image, detail=1, paragraph=False, decoder="greedy", batch_size=1, workers=0
+            )
+            fields, ocr_codes = parse_text(lines, image.shape[0], cfg.name_fraction, cfg.confidence)
+            if cfg.prominent_price_field:
+                if cfg.prominent_price_field not in ("price_card", "price_default"):
+                    raise ValueError("Unsupported prominent price field")
+                if not fields.get(cfg.prominent_price_field):
+                    fields[cfg.prominent_price_field] = prominent_price(
+                        lines,
+                        image.shape[0],
+                        image.shape[1],
+                        cfg.price_confidence,
+                        cfg.get("price_layout"),
+                    )
+            codes.update(ocr_codes)
+            matched, suggestions = match_catalog(
+                connection, codes, fields["product_name"], cfg.top_k
+            )
+            record = dict.fromkeys(FIELDS, "")
+            record.update(fields)
+            record.update(qr_values)
+            if len(codes) == 1:
+                record["barcode"] = next(iter(codes))
+            if matched:
+                record["product_name"] = matched["fullname"]
+                record["barcode"] = matched["code"]
+            record.update(filename=row["filename"], frame_timestamp=row["frame_timestamp"])
+            record.update(dict(zip(["x_min", "y_min", "x_max", "y_max"], row["bbox_xyxy"])))
+            writer.writerow(record)
+            details.write(
+                json.dumps(
+                    dict(
+                        input=row,
+                        fields=record,
+                        raw_ocr=[
+                            dict(
+                                text=text,
+                                confidence=float(score),
+                                bbox=[
+                                    [float(coordinate) for coordinate in point] for point in bbox
+                                ],
+                            )
+                            for bbox, text, score in lines
+                        ],
+                        decoded_codes=[
+                            dict(text=code.text, format=str(code.format)) for code in decoded
+                        ],
+                        exact_catalog_match=matched,
+                        catalog_suggestions=suggestions,
+                        seconds=time.perf_counter() - tick,
+                    ),
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            counts[row["filename"]] += 1
+            counts["__exact_matches"] += int(matched is not None)
+            print(f"{row['filename']} {row['image']} {time.perf_counter()-tick:.2f}s", flush=True)
+    connection.close()
+    write_json(
+        output / "summary.json",
+        dict(
+            counts=dict(counts),
+            seconds=time.perf_counter() - start,
+            gpu=False,
+            input_sha256=checksum(inputs),
+            catalogue_sha256=checksum(resolve(cfg.catalogue_csv)),
+            note="One row per crop observation; not unique tracked price tags. Empty means unknown.",
+        ),
+    )
+
+
+if __name__ == "__main__":
+    main()
