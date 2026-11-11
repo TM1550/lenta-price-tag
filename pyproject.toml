@@ -22,6 +22,9 @@ omegaconf = "^2.3.0"
 click = ">=8,<9"
 numpy = ">=1.26,<3"
 
+[tool.poetry.scripts]
+price-scanner = "lenta_price_tag_scanner.commands:main"
+
 [[tool.poetry.source]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
